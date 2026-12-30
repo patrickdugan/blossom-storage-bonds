@@ -20,12 +20,21 @@ const outpoint=(text)=>{
   return m[1].toLowerCase()+':'+Number(m[2]);
 };
 function sats(value) {
-  expect((typeof value==='number'||typeof value==='string')&&Number.isFinite(Number(value)),
-    'invalid Bitcoin amount');
-  const str=Number(value).toFixed(8),[whole,part]=str.split('.');
-  expect(Number(value)>=0 && Number(value)<=21_000_000,'Bitcoin money range');
-  const n=BigInt(whole)*100_000_000n+BigInt(part);
-  expect(n<=2_100_000_000_000_000n,'Bitcoin satoshi overflow');
+  let str;
+  if (typeof value === 'number') {
+    expect(Number.isFinite(value) && value >= 0 && value <= 21_000_000, 'invalid Bitcoin amount');
+    str = value.toFixed(8);
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const m = /^(\d+)(?:\.(\d{1,8}))?$/.exec(trimmed);
+    expect(m, 'invalid Bitcoin amount');
+    str = m[1] + '.' + (m[2] ?? '').padEnd(8, '0');
+  } else {
+    fail('invalid Bitcoin amount');
+  }
+  const [whole, part] = str.split('.');
+  const n = BigInt(whole) * 100_000_000n + BigInt(part);
+  expect(n >= 0n && n <= 2_100_000_000_000_000n, 'Bitcoin satoshi overflow');
   return n;
 }
 const satNumber=v=>{const n=sats(v);return Number(n);};
@@ -111,8 +120,10 @@ export async function observe(m, view) {
         'coinbase input or invalid prevout');
       return outpoint(x.txid+':'+x.vout);
     });
-    expect(spent.length===record.inputs.length &&
-      spent.every(v=>record.inputs.map(outpoint).includes(v)),
+    const expectedInputs=new Set(record.inputs.map(outpoint));
+    expect(spent.length===expectedInputs.size &&
+      new Set(spent).size===spent.length &&
+      spent.every(v=>expectedInputs.has(v)),
       'confirmed input set differs from signed intent');
     expect(tx.vout.length===record.outputs.length,'confirmed output count differs from terms');
     for(const expected of record.outputs) {
@@ -164,6 +175,7 @@ export function bitcoinCli(binary,{network,datadir}) {
   expect(typeof binary==='string'&&binary.length>0,'missing trusted bitcoin-cli');
   return {
     rpc(method,params) {
+      expect(typeof method==='string'&&/^[a-z0-9_]+$/.test(method),'invalid Bitcoin RPC method');
       const argv=['-chain='+network];
       if(datadir)argv.push('-datadir='+datadir);
       argv.push(method,...params.map(x=>typeof x==='boolean'?String(x):String(x)));

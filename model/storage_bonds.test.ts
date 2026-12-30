@@ -192,3 +192,30 @@ test("sizes: what a deal costs on chain", () => {
   assert.equal(dealVbytes(0, leaves), 308, "happy path: fund and cooperative close");
   assert.equal(dealVbytes(1, leaves), 308 + 187 + 203 + 2 * 153);
 });
+
+test("security: delimiter injection, vacuous epoch proofs, truncated scripts and invalid locktimes fail closed", () => {
+  assert.throws(() => replicaKey(SECRET, "blob|p1", "p2"), RangeError);
+  assert.throws(() => replicaKey(SECRET, "blob", "p1|p2"), RangeError);
+  assert.throws(() => replicaKey(Buffer.alloc(0), "blob", "p1"), RangeError);
+  assert.throws(() => buildTree([]), RangeError);
+
+  const { chunks, tree } = replica("p1");
+  const nonce = randomBytes(32);
+  // Vacuous q=0 and truncated/oversized epoch proofs must never pass or crash.
+  assert.equal(verifyEpoch(tree.root, tree.n, nonce, 0, { chunks: [], paths: [] }), false);
+  assert.equal(verifyEpoch(tree.root, tree.n, nonce, 2, { chunks: [chunks[0]], paths: [merkleProof(tree, 0)] }), false);
+  assert.equal(merkleVerify(tree.root, tree.n, 1.5, chunks[1], merkleProof(tree, 1)), false);
+
+  // Truncated pushdata in tapscript must fail.
+  assert.equal(runTapscript(Buffer.from([0x20, 0x01, 0x02]), [], ctx("trunc")).ok, false);
+  // Negative locktime in CLTV / CSV must fail (BIP65/BIP112).
+  const negCltv = Buffer.from([0x01, 0x81, 0xb1, 0x75, 0x51]); // push -1, OP_CLTV, OP_DROP, OP_1
+  assert.equal(runTapscript(negCltv, [], ctx("neg", 0, 0)).ok, false);
+  const negCsv = Buffer.from([0x01, 0x81, 0xb2, 0x75, 0x51]);
+  assert.equal(runTapscript(negCsv, [], ctx("neg", 0, 0)).ok, false);
+  // CLTV height vs unix timestamp domain mismatch must fail.
+  const b = bondState(0);
+  assert.equal(runTapscript(b.refund, [sign(P, "refund")], ctx("refund", 500_000_001)).ok, false);
+  // Empty pubkey in CHECKSIG must fail per BIP342 even when signature is empty.
+  assert.equal(runTapscript(Buffer.from([0xac]), [Buffer.alloc(0), Buffer.alloc(0)], ctx("empty-pk")).ok, false);
+});

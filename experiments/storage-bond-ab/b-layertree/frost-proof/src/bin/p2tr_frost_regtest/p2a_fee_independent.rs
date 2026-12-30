@@ -33,7 +33,8 @@ fn signed_parent(
         "FROST fee-independent parent must be single-input TRUC v3")?;
     require(tx.output.last().map(|o|o.value==Amount::ZERO&&o.script_pubkey==anchor())
         ==Some(true),"parent must commit the exact zero-value P2A anchor")?;
-    let total:u64=tx.output.iter().map(|o|o.value.to_sat()).sum();
+    let total:u64=tx.output.iter().try_fold(0u64,|acc,o|acc.checked_add(o.value.to_sat()))
+        .ok_or("frozen parent output sum overflowed")?;
     require(total==principal,"frozen parent must preserve entire carrier principal")?;
     let (signed,incomplete)=sign_frost_keypath(
         public,keys,ids,[0,2],&tx,&[prev.clone()],tap,rng)?;

@@ -172,3 +172,19 @@ test('same source cannot record two competing updates under concurrent writers',
   assert.equal(results.filter(x=>x.status==='rejected').length,1);
   assert.equal((await f.state('alice')).generation,2);
 });
+
+test('key-reordered envelope produces identical canonical deliveryDigest and nested anchorDir is rejected',async t=>{
+  const f=await fixture(t),m2=toyManifest(2);
+  const e=f.issue('alice',m2);
+  const reordered={signature:e.signature,payload:e.payload};
+  const v1=authenticateDelivery(e,f.opts('alice'));
+  const v2=authenticateDelivery(reordered,f.opts('alice'));
+  assert.equal(v1.deliveryDigest,v2.deliveryDigest);
+  await assert.rejects(
+    receiveDelivery({...f.opts('alice'),anchorDir:join(f.opts('alice').packageDir,'nested'),
+      envelope:e,bootstrapPin:pin(m2)}),
+    /separate from package directory/,
+  );
+  const a=await f.receive('alice',e,pin(m2));
+  assert.throws(()=>verifyAck(a,'alice',f.publicKeys.alice,{}),/holder acknowledgement/);
+});

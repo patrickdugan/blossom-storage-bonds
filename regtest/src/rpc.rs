@@ -17,7 +17,10 @@ impl Rpc {
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         let body = json!({ "jsonrpc": "1.0", "id": "bsb", "method": method, "params": params });
-        let resp = ureq::post(&self.url).set("Authorization", &self.auth).send_json(body);
+        let resp = ureq::post(&self.url)
+            .timeout(std::time::Duration::from_secs(30))
+            .set("Authorization", &self.auth)
+            .send_json(body);
         let v: Value = match resp {
             Ok(r) => r.into_json().map_err(|e| e.to_string())?,
             Err(ureq::Error::Status(_, r)) => r.into_json().map_err(|e| e.to_string())?,
