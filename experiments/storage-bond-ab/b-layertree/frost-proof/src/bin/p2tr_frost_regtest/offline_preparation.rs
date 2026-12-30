@@ -91,10 +91,14 @@ pub(super) fn prepare(args:Vec<String>)->ResultX<()> {
             (Builder::new().push_opcode(OP_RETURN).push_slice(exit_commit).into_script(),0)])?;
         require(rpc.witness_authorization(&exit)?,
             "frozen 60/40 exit did not pass Bitcoin Core mempool policy")?;
-        let input_sum=carrier_output.value.to_sat()+sponsor_input_sats;
-        let output_sum:u64=exit.output.iter().map(|o|o.value.to_sat()).sum();
-        require(input_sum-output_sum==EXTERNAL_FEE &&
-            exit.output[0].value.to_sat()+exit.output[1].value.to_sat()==PRINCIPAL,
+        let input_sum=carrier_output.value.to_sat().checked_add(sponsor_input_sats)
+            .ok_or("frozen exit input sum overflowed")?;
+        let output_sum:u64=exit.output.iter().try_fold(0u64,|acc,o|acc.checked_add(o.value.to_sat()))
+            .ok_or("frozen exit output sum overflowed")?;
+        let fee=input_sum.checked_sub(output_sum).ok_or("frozen exit outputs exceed inputs")?;
+        let payout_sum=exit.output[0].value.to_sat().checked_add(exit.output[1].value.to_sat())
+            .ok_or("frozen exit beneficiary sum overflowed")?;
+        require(fee==EXTERNAL_FEE && payout_sum==PRINCIPAL,
             "frozen exit consumed principal for fees or leaked funds")?;
         let refresh_broadcast=if generation<2 {
             let refresh_commit=commit(&format!("advance-generation-{generation}"),

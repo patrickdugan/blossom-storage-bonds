@@ -53,19 +53,27 @@ export function liftX(x: bigint): Point {
   return { x, y: y & 1n ? P - y : y };
 }
 
-export const be32 = (n: bigint): Buffer => Buffer.from(n.toString(16).padStart(64, "0"), "hex");
+export const be32 = (n: bigint): Buffer => {
+  if (n < 0n || n >= (1n << 256n)) throw new RangeError("be32: integer out of 256-bit unsigned range");
+  return Buffer.from(n.toString(16).padStart(64, "0"), "hex");
+};
 export const int = (b: Uint8Array): bigint => (b.length === 0 ? 0n : BigInt("0x" + Buffer.from(b).toString("hex")));
 
 /** d is normalised so that d·G has an even y, as BIP340 x-only keys require. */
 export interface Key { readonly d: bigint; readonly x: string }
 export function keyFrom(d0: bigint): Key {
+  if (d0 <= 0n || d0 >= N) throw new RangeError("secret key must be in 1..N-1");
   const Q = mul(d0, G)!;
   return { d: Q.y & 1n ? N - d0 : d0, x: be32(Q.x).toString("hex") };
 }
 export const keyFromSeed = (seed: string): Key => keyFrom(mod(int(sha256("bsb-fixture-key|", seed)), N) || 1n);
 
-export function schnorrSign(m: Uint8Array, d: bigint, aux: Uint8Array = Buffer.alloc(32)): Buffer {
-  const Px = be32(mul(d, G)!.x);
+export function schnorrSign(m: Uint8Array, d0: bigint, aux: Uint8Array = Buffer.alloc(32)): Buffer {
+  if (d0 <= 0n || d0 >= N) throw new RangeError("secret key must be in 1..N-1");
+  if (aux.length !== 32) throw new RangeError("aux_rand must be 32 bytes");
+  const P = mul(d0, G)!;
+  const d = P.y & 1n ? N - d0 : d0;
+  const Px = be32(P.x);
   const t = be32(d ^ int(taggedHash("BIP0340/aux", aux)));
   const k0 = mod(int(taggedHash("BIP0340/nonce", t, Px, m)), N);
   if (k0 === 0n) throw new Error("nonce is zero");

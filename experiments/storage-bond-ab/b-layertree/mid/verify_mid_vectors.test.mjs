@@ -87,4 +87,6 @@ test('reject MID transaction witness forgery and loss of lineage',()=>{
   assert.throws(()=>verifyVectors(b),/failed to spend Alice/);
   const c=fixture();c.aliceExit.allWitnessInputsNonempty=false;
   assert.throws(()=>verifyVectors(c),/oracle\+fee signed/);
+  const d=fixture();d.aliceExit.inputOutpoints=[H('f')+':0',H('f')+':0'];
+  assert.throws(()=>verifyVectors(d),/duplicate input outpoint/);
 });

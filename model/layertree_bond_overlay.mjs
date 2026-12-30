@@ -2,7 +2,15 @@
 import {createHash} from 'node:crypto';
 const H = x => createHash('sha256').update(JSON.stringify(x)).digest('hex');
 const check = (ok,why) => {if (!ok) throw new Error(why);};
-const op = x => typeof x === 'string' && /^[0-9a-f]{64}:[0-9]+$/i.test(x);
+const op = x => {
+  if (typeof x !== 'string') return false;
+  const m = /^([0-9a-f]{64}):(0|[1-9][0-9]*)$/.exec(x);
+  if (!m) return false;
+  const vout = Number(m[2]);
+  return Number.isSafeInteger(vout) && vout <= 0xffffffff;
+};
+const hexScript = x => typeof x === 'string' && x.length >= 2 && x.length % 2 === 0 && /^[0-9a-f]+$/.test(x);
+const lineageKey = t => JSON.stringify([t.provider, t.nonce]);
 const sat = x => Number.isSafeInteger(x) && x >= 0 && x <= 0x7fffffff;
 const clone = x => structuredClone(x);
 const principal = s => s.bonds.filter(b=>!b.closed).reduce((n,b)=>n+b.terms.stake,0);
@@ -23,13 +31,16 @@ function quorum(s,a,voters) {
 }
 function finish(s) { s.root=root(s); return s; }
 const validTerms = t => {
-  check(typeof t.id==='string' && t.id.length>0 && typeof t.provider==='string' &&
-    typeof t.client==='string' && typeof t.deal==='string' && typeof t.sector==='string' &&
+  check(typeof t.id==='string' && t.id.length>0 &&
+    typeof t.provider==='string' && t.provider.length>0 &&
+    typeof t.client==='string' && t.client.length>0 &&
+    typeof t.deal==='string' && t.deal.length>0 &&
+    typeof t.sector==='string' && t.sector.length>0 &&
     typeof t.nonce==='string' && t.nonce.length>0, 'bad identifiers');
   check(sat(t.stake) && t.stake>0, 'bad collateral amount');
   check(['filecoin-windowpost','blossom-pdp'].includes(t.proofKind), 'unknown proof kind');
-  check(typeof t.clientScript==='string' && /^[0-9a-f]+$/i.test(t.clientScript), 'bad client script');
-  check(typeof t.providerScript==='string' && /^[0-9a-f]+$/i.test(t.providerScript), 'bad provider script');
+  check(hexScript(t.clientScript), 'bad client script');
+  check(hexScript(t.providerScript), 'bad provider script');
   check(Number.isSafeInteger(t.startEpoch) && t.startEpoch>=0 &&
     Number.isSafeInteger(t.endEpoch) && t.endEpoch>t.startEpoch &&
     Number.isSafeInteger(t.refundHeight) && t.refundHeight>0 &&
@@ -42,7 +53,7 @@ export function genesis({outpoint,signers,threshold,terms}) {
   check(Number.isInteger(threshold) && threshold>=2 && threshold<=signers.length, 'bad threshold');
   check(Array.isArray(terms) && terms.length>0, 'no members');
   terms.forEach(validTerms);
-  const usedLineages=terms.map(t=>t.provider+'|'+t.nonce);
+  const usedLineages=terms.map(lineageKey);
   check(new Set(usedLineages).size===usedLineages.length, 'duplicate lineages');
   check(new Set(terms.map(t=>t.id)).size===terms.length, 'duplicate bond IDs');
   const bonds=terms.map(terms=>({terms:clone(terms),termsHash:H(terms),lastEpoch:terms.startEpoch-1,
@@ -75,9 +86,10 @@ export function observe(s,a,voters) {
   check(Number.isInteger(a.epoch) && a.epoch>b.lastEpoch && a.epoch<=b.terms.endEpoch,
     'replayed proof epoch');
   check(Number.isInteger(a.finalizedEpoch) && a.finalizedEpoch>=a.epoch &&
-    /^[0-9a-f]{64}$/i.test(a.checkpoint), 'unfinalized checkpoint');
-  check(['pass','fault'].includes(a.verdict) && /^[0-9a-f]{64}$/i.test(a.evidenceHash), 'bad verdict evidence');
-  check(Number.isInteger(a.bitcoinHeight) && a.bitcoinHeight>=0, 'bad bitcoin height');
+    /^[0-9a-f]{64}$/.test(a.checkpoint), 'unfinalized checkpoint');
+  check(['pass','fault'].includes(a.verdict) && /^[0-9a-f]{64}$/.test(a.evidenceHash), 'bad verdict evidence');
+  check(Number.isSafeInteger(a.bitcoinHeight) && a.bitcoinHeight>=0 &&
+    Number.isSafeInteger(a.bitcoinHeight+b.terms.challengeBlocks), 'bad bitcoin height');
   if (a.verdict==='pass') check(a.epoch===b.lastEpoch+1, 'skipped storage epoch');
   b.lastEpoch=a.epoch;
   if(a.verdict==='fault') b.challenge={epoch:a.epoch,deadline:a.bitcoinHeight+b.terms.challengeBlocks,
@@ -111,7 +123,7 @@ export function payout(s,a,voters) {
 export function admit(s,a,voters) {
   quorum(s,a,voters);
   check(a.kind==='admit', 'wrong transition');validTerms(a.terms);
-  const t=a.terms,lineage=t.provider+'|'+t.nonce;
+  const t=a.terms,lineage=lineageKey(t);
   check(!s.usedLineages.includes(lineage) && !s.bonds.some(b=>b.terms.id===t.id),
     'historical nonce or duplicate id');
   check(s.carrier.value>0 && s.carrier.outpoint!==null, 'cannot join a closed carrier');

@@ -29,13 +29,20 @@ function checkRoot(r,amount){
     Number(bytes.readBigUInt64LE(32))===amount && bytes[40]===1,
     'MID root sum encoding is not canonical');
 }
+function parseOutpoint(o){
+  check(typeof o==='string','invalid outpoint');
+  const m=/^([a-f0-9]{64}):(0|[1-9][0-9]*)$/i.exec(o);
+  check(m&&Number.isSafeInteger(Number(m[2]))&&Number(m[2])<=0xffffffff,'invalid outpoint '+o);
+  return m[1].toLowerCase()+':'+Number(m[2]);
+}
 function checkTx(t,expectedSum,ownerScript){
   check(t&&h64(t.txid)&&h64(t.wtxid)&&
     Number.isInteger(t.vbytes)&&t.vbytes>0 &&
     Array.isArray(t.inputOutpoints)&&t.inputOutpoints.length===2 &&
-    t.inputOutpoints.every(o=>/^[a-f0-9]{64}:[0-9]+$/i.test(o)) &&
     t.allWitnessInputsNonempty===true,
     'missing two-input oracle+fee signed MID witness');
+  const normInputs=t.inputOutpoints.map(parseOutpoint);
+  check(new Set(normInputs).size===2,'duplicate input outpoint in MID witness');
   check(t.wtxid.toLowerCase()===doubleHash(t.hex),
     'real signed MID witness was substituted or mislabeled');
   check(Array.isArray(t.outputs)&&t.outputs.length===2 &&
@@ -81,10 +88,10 @@ export function verifyVectors(v){
   check(v.aliceExit.outputs[1].sats===60_000&&
     v.bobExit.outputs[1].sats===40_000,
     'MID signed owner entitlement amounts changed');
-  check(v.bobExit.inputOutpoints[0]===v.aliceExit.txid+':0',
+  check(parseOutpoint(v.bobExit.inputOutpoints[0])===v.aliceExit.txid.toLowerCase()+':0',
     'MID Bob exit failed to spend Alice exit successor');
-  check(v.aliceExit.txid!==v.bobExit.txid&&
-    v.aliceExit.wtxid!==v.bobExit.wtxid,
+  check(v.aliceExit.txid.toLowerCase()!==v.bobExit.txid.toLowerCase()&&
+    v.aliceExit.wtxid.toLowerCase()!==v.bobExit.wtxid.toLowerCase(),
     'MID signed exits share transaction identity');
   return {
     schema:'bsb-sapio-pinned-mid-exit-verified-v1',

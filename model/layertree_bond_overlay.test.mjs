@@ -96,3 +96,15 @@ test('fresh join requires exact additional principal and unique lineage',()=>{
   assert.equal(n.carrier.value,120000);
   assert.equal(n.bonds.length,3);
 });
+test('reject uppercase/leading-zero outpoint replay and lineage delimiter collisions',()=>{
+  const s=S();
+  const n=refresh(s,r(s,O('a')),Q);
+  // Uppercase hex or leading-zero vout must not bypass usedOutpoints replay checks.
+  assert.throws(()=>refresh(n,r(n,'A'.repeat(64)+':0'),Q),/lineage/);
+  assert.throws(()=>refresh(n,r(n,'a'.repeat(64)+':00'),Q),/lineage/);
+  // Delimiter collision in provider|nonce must not collide distinct (provider, nonce) pairs.
+  const t1={...t('c1',10000),provider:'miner|a',nonce:'b'};
+  const t2={...t('c2',10000),provider:'miner',nonce:'a|b'};
+  const g=genesis({outpoint:O('0'),signers:['f1','f2'],threshold:2,terms:[t1,t2]});
+  assert.equal(g.bonds.length,2);
+});

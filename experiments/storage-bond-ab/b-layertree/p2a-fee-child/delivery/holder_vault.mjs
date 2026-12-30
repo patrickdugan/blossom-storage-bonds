@@ -5,25 +5,36 @@
  */
 import {createHash, sign, verify} from 'node:crypto';
 import {constants} from 'node:fs';
-import {open, mkdir, readdir, readFile, rmdir, stat} from 'node:fs/promises';
-import {join, resolve} from 'node:path';
+import {lstat, open, mkdir, readdir, rmdir} from 'node:fs/promises';
+import {isAbsolute, join, relative, resolve} from 'node:path';
 
 const DELIVERY='bsb-p2a-holder-delivery-v1';
 const ACK='bsb-p2a-holder-ack-v1';
 const ANCHOR='bsb-p2a-holder-anchor-v1';
 const NET='disposable-regtest-only';
+const MAX_RECORD_BYTES=3_000_000;
 const tag=(kind,obj)=>Buffer.concat([Buffer.from('BSB/'+kind+'/v1\0'),Buffer.from(JSON.stringify(obj))]);
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const ok=(c,m)=>{if(!c)throw Error(m);};
 const h64=s=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s);
 const b64=s=>{ok(typeof s==='string'&&s.length%4!==1&&/^[A-Za-z0-9+/]*={0,2}$/.test(s),'noncanonical base64');const b=Buffer.from(s,'base64');ok(b.toString('base64')===s,'noncanonical base64');return b;};
 const keys=(o,names)=>{ok(o&&typeof o==='object'&&!Array.isArray(o)&&
+  Object.getPrototypeOf(o)===Object.prototype&&
   Object.keys(o).sort().join('|')===names.slice().sort().join('|'),'unexpected '+names[0]+' fields');};
+const canonicalOrder=(o,names)=>{const out={};for(const k of names)out[k]=o[k];return out;};
 const validHolder=h=>h==='alice'||h==='bob';
 const fileName=n=>'g-'+String(n).padStart(8,'0')+'.json';
+const genOf=f=>Number(f.slice(2,-5));
 const asciiHex=s=>typeof s==='string'&&s.length>=120&&s.length%2===0&&/^[a-fA-F0-9]+$/.test(s);
 const satsFor=(m,holder)=>holder==='alice'?m.aliceSats:m.bobSats;
-const id=s=>typeof s==='string'&&/^[a-f0-9]{64}:[0-9]+$/.test(s);
+const id=s=>typeof s==='string'&&/^[a-f0-9]{64}:(?:0|[1-9][0-9]*)$/.test(s)&&Number(s.split(':')[1])<=0xffffffff;
+const disjointDirs=(a,b)=>{
+  const ra=resolve(a),rb=resolve(b);
+  if(ra===rb)return false;
+  const relAB=relative(ra,rb),relBA=relative(rb,ra);
+  const inside=(r)=>r===''||(!r.startsWith('..')&&!isAbsolute(r));
+  return !inside(relAB)&&!inside(relBA);
+};
 
 /** Transport-only structural checks, deliberately NOT a Bitcoin script verifier. */
 export function inspectManifest(bytes,holder,pinnedScript){
@@ -84,11 +95,17 @@ export function issueDelivery({holder,manifestBytes,previousDeliveryDigest=null,
   return {payload,signature};
 }
 
+const PAYLOAD_FIELDS=['schema','network','holder','generation','previousDeliveryDigest',
+  'carrierBefore','holderScript','manifestSha256','manifestBase64'];
+const ACK_FIELDS=['schema','network','holder','generation','deliveryDigest',
+  'manifestSha256','carrierBefore'];
+
 export function authenticateDelivery(envelope,{holder,signerPublicKey,pinnedScript}){
+  ok(validHolder(holder),'invalid holder');
   keys(envelope,['payload','signature']);
-  const p=envelope.payload;
-  keys(p,['schema','network','holder','generation','previousDeliveryDigest',
-    'carrierBefore','holderScript','manifestSha256','manifestBase64']);
+  const rawPayload=envelope.payload;
+  keys(rawPayload,PAYLOAD_FIELDS);
+  const p=canonicalOrder(rawPayload,PAYLOAD_FIELDS);
   ok(p.schema===DELIVERY&&p.network===NET&&p.holder===holder&&
     p.holderScript===pinnedScript&&Number.isSafeInteger(p.generation)&&
     p.generation>=0&&(p.previousDeliveryDigest===null||h64(p.previousDeliveryDigest))&&
@@ -101,16 +118,30 @@ export function authenticateDelivery(envelope,{holder,signerPublicKey,pinnedScri
     'signed envelope not bound to latest carrier');
   ok(verify(null,tag('P2A-DELIVERY',p),signerPublicKey,b64(envelope.signature)),
     'delivery signature rejected');
-  return {generation:p.generation,deliveryDigest:sha(Buffer.from(JSON.stringify(envelope))),
+  const canonicalEnvelope={payload:p,signature:envelope.signature};
+  return {generation:p.generation,deliveryDigest:sha(Buffer.from(JSON.stringify(canonicalEnvelope))),
     manifestSha256:p.manifestSha256,carrierBefore:p.carrierBefore,
     previousDeliveryDigest:p.previousDeliveryDigest};
 }
 
-async function syncDir(dir){const d=await open(dir,'r');try{await d.sync();}finally{await d.close();}}
+async function syncDir(dir){
+  const d=await open(dir,'r');
+  try{await d.sync();}
+  catch(e){if(!(process.platform==='win32'&&(e.code==='EPERM'||e.code==='EINVAL')))throw e;}
+  finally{await d.close();}
+}
+async function readBoundedNoFollow(filePath){
+  const f=await open(filePath,constants.O_RDONLY|(constants.O_NOFOLLOW??0));
+  try{
+    const st=await f.stat();
+    ok(st.isFile()&&st.size>0&&st.size<=MAX_RECORD_BYTES,'unsafe vault record size');
+    return await f.readFile('utf8');
+  }finally{await f.close();}
+}
 async function writeOnce(dir,name,obj){
   const filename=join(dir,name);
   const f=await open(filename,constants.O_CREAT|constants.O_EXCL|
-    constants.O_WRONLY|constants.O_NOFOLLOW,0o600);
+    constants.O_WRONLY|(constants.O_NOFOLLOW??0),0o600);
   try{await f.writeFile(JSON.stringify(obj)+'\n');await f.sync();}
   finally{await f.close();}
   await syncDir(dir);
@@ -119,21 +150,23 @@ const numbered=f=>/^g-[0-9]{8,}\.json$/.test(f);
 
 /** An anchor directory MUST be on storage the package adversary cannot rewind. */
 export async function readHolderState({packageDir,anchorDir,holder,signerPublicKey,pinnedScript}){
-  ok(resolve(packageDir)!==resolve(anchorDir),'anchor must be separate from package directory');
+  ok(disjointDirs(packageDir,anchorDir),'anchor must be separate from package directory');
   await mkdir(packageDir,{recursive:true,mode:0o700});
   await mkdir(anchorDir,{recursive:true,mode:0o700});
-  ok((await stat(packageDir)).isDirectory()&&(await stat(anchorDir)).isDirectory(),
+  const [pStat,aStat]=await Promise.all([lstat(packageDir),lstat(anchorDir)]);
+  ok(pStat.isDirectory()&&!pStat.isSymbolicLink()&&aStat.isDirectory()&&!aStat.isSymbolicLink(),
     'unsafe vault directory');
   const [packages,anchors]=await Promise.all([readdir(packageDir),readdir(anchorDir)]);
-  const ps=packages.filter(numbered).sort(),as=anchors.filter(numbered).sort();
+  const cmp=(a,b)=>genOf(a)-genOf(b);
+  const ps=packages.filter(numbered).sort(cmp),as=anchors.filter(numbered).sort(cmp);
   ok(ps.length===packages.length&&as.length===anchors.filter(f=>f!=='.writer-lock').length,
     'unexpected vault files or pending package');
   ok(ps.join('|')===as.join('|'),'anchor/package mismatch or interrupted write');
   let previous=null,latest=null;
   for(const filename of ps){
     let obj, anchor;
-    try{obj=JSON.parse(await readFile(join(packageDir,filename),'utf8'));
-      anchor=JSON.parse(await readFile(join(anchorDir,filename),'utf8'));}
+    try{obj=JSON.parse(await readBoundedNoFollow(join(packageDir,filename)));
+      anchor=JSON.parse(await readBoundedNoFollow(join(anchorDir,filename)));}
     catch{throw Error('truncated or missing recovery record');}
     const verified=authenticateDelivery(obj,{holder,signerPublicKey,pinnedScript});
     keys(anchor,['schema','holder','generation','deliveryDigest','previousDeliveryDigest']);
@@ -151,17 +184,22 @@ export async function readHolderState({packageDir,anchorDir,holder,signerPublicK
 }
 
 export function makeAck(state,holder,holderPrivateKey){
+  ok(validHolder(holder),'invalid holder');
   const payload={schema:ACK,network:NET,holder,generation:state.generation,
     deliveryDigest:state.deliveryDigest,manifestSha256:state.manifestSha256,
     carrierBefore:state.carrierBefore};
   return {payload,signature:sign(null,tag('P2A-ACK',payload),holderPrivateKey).toString('base64')};
 }
 export function verifyAck(ack,holder,holderPublicKey,expected){
+  ok(validHolder(holder)&&expected&&typeof expected==='object'&&
+    Number.isSafeInteger(expected.generation)&&expected.generation>=0&&
+    h64(expected.manifestSha256)&&id(expected.carrierBefore),
+    'unsigned, stale or mismatched holder acknowledgement');
   keys(ack,['payload','signature']);
-  keys(ack.payload,['schema','network','holder','generation','deliveryDigest',
-    'manifestSha256','carrierBefore']);
-  const p=ack.payload;
+  keys(ack.payload,ACK_FIELDS);
+  const p=canonicalOrder(ack.payload,ACK_FIELDS);
   ok(p.schema===ACK&&p.network===NET&&p.holder===holder&&
+    Number.isSafeInteger(p.generation)&&p.generation>=0&&
     p.generation===expected.generation&&p.manifestSha256===expected.manifestSha256&&
     p.carrierBefore===expected.carrierBefore&&h64(p.deliveryDigest)&&
     (!expected.deliveryDigest||p.deliveryDigest===expected.deliveryDigest)&&
@@ -179,6 +217,7 @@ export function refreshAcknowledged(acks,holderKeys,expected){
 export async function receiveDelivery({packageDir,anchorDir,holder,signerPublicKey,
   pinnedScript,holderPrivateKey,envelope,bootstrapPin}){
   ok(validHolder(holder),'invalid holder');
+  ok(disjointDirs(packageDir,anchorDir),'anchor must be separate from package directory');
   const verified=authenticateDelivery(envelope,{holder,signerPublicKey,pinnedScript});
   await mkdir(anchorDir,{recursive:true,mode:0o700});
   const lock=join(anchorDir,'.writer-lock');
@@ -199,7 +238,11 @@ export async function receiveDelivery({packageDir,anchorDir,holder,signerPublicK
         verified.previousDeliveryDigest===previous.deliveryDigest,
         'stale, skipped or equivocating delivery rejected');
     }
-    await writeOnce(packageDir,fileName(verified.generation),envelope);
+    const canonicalEnvelope={
+      payload:canonicalOrder(envelope.payload,PAYLOAD_FIELDS),
+      signature:envelope.signature,
+    };
+    await writeOnce(packageDir,fileName(verified.generation),canonicalEnvelope);
     await writeOnce(anchorDir,fileName(verified.generation),{
       schema:ANCHOR,holder,generation:verified.generation,
       deliveryDigest:verified.deliveryDigest,

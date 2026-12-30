@@ -47,10 +47,16 @@ const indexFrom = (digest: Uint8Array, n: number): number => Number(Buffer.from(
 // ───────────────────────────── replicas and chunks ─────────────────────────────
 
 /** Per-replica key. The blob id is in the key, so CTR never reuses a keystream across blobs. */
-export const replicaKey = (clientSecret: Uint8Array, blobId: string, providerId: string): Buffer =>
-  sha256("bsb/replica-key|", Buffer.from(clientSecret), `|${blobId}|${providerId}`);
+export const replicaKey = (clientSecret: Uint8Array, blobId: string, providerId: string): Buffer => {
+  if (clientSecret.length === 0) throw new RangeError("clientSecret must be non-empty");
+  if (!blobId || !providerId || blobId.includes("|") || blobId.includes("\0") || providerId.includes("|") || providerId.includes("\0")) {
+    throw new RangeError("blobId and providerId must be non-empty and free of delimiter characters ('|', NUL)");
+  }
+  return sha256("bsb/replica-key|", Buffer.from(clientSecret), `|${blobId}|${providerId}`);
+};
 
 export function encryptReplica(plain: Uint8Array, key: Uint8Array): Buffer {
+  if (key.length !== 32) throw new RangeError("AES-256-CTR key must be 32 bytes");
   const c = createCipheriv("aes-256-ctr", key, Buffer.alloc(16));
   return Buffer.concat([c.update(plain), c.final()]);
 }
@@ -78,6 +84,7 @@ const nodeHash = (l: Uint8Array, r: Uint8Array): Buffer => sha256(Buffer.from([1
 export interface Tree { readonly n: number; readonly levels: Buffer[][]; readonly root: Buffer }
 
 export function buildTree(chunks: Buffer[]): Tree {
+  if (chunks.length === 0) throw new RangeError("cannot build Merkle tree over zero chunks");
   const levels: Buffer[][] = [chunks.map(leafHash)];
   while (levels[levels.length - 1].length > 1) {
     const prev = levels[levels.length - 1];
@@ -90,28 +97,39 @@ export function buildTree(chunks: Buffer[]): Tree {
 }
 
 export function merkleProof(t: Tree, idx: number): Buffer[] {
+  if (!Number.isSafeInteger(idx) || idx < 0 || idx >= t.n) throw new RangeError("chunk index out of range");
   const path: Buffer[] = [];
-  for (let lvl = 0, i = idx; lvl < t.levels.length - 1; lvl++, i >>= 1) {
+  for (let lvl = 0, i = idx; lvl < t.levels.length - 1; lvl++, i = Math.floor(i / 2)) {
     const row = t.levels[lvl];
-    path.push(row[i ^ 1] ?? row[i]);
+    const sibIdx = i % 2 === 0 ? i + 1 : i - 1;
+    path.push(row[sibIdx] ?? row[i]);
   }
   return path;
 }
 
 export function merkleVerify(root: Uint8Array, n: number, idx: number, c: Uint8Array, path: Buffer[]): boolean {
-  if (idx < 0 || idx >= n) return false;
+  if (root.length !== 32 || !Number.isSafeInteger(n) || n <= 0 || !Number.isSafeInteger(idx) || idx < 0 || idx >= n) return false;
+  if (!Array.isArray(path)) return false;
   let depth = 0;
   for (let w = n; w > 1; w = Math.ceil(w / 2)) depth++;
   if (path.length !== depth) return false;
   let h = leafHash(c);
-  path.forEach((sib, lvl) => { h = (idx >> lvl) & 1 ? nodeHash(sib, h) : nodeHash(h, sib); });
+  const bIdx = BigInt(idx);
+  for (let lvl = 0; lvl < path.length; lvl++) {
+    const sib = path[lvl];
+    if (!sib || sib.length !== 32) return false;
+    h = (bIdx >> BigInt(lvl)) & 1n ? nodeHash(sib, h) : nodeHash(h, sib);
+  }
   return sha256(Buffer.from([2]), u64(n), h).equals(Buffer.from(root));
 }
 
 // ───────────────────────────── layer 1: pay per proof ─────────────────────────────
 
-export const epochIndices = (nonce: Uint8Array, n: number, q: number): number[] =>
-  Array.from({ length: q }, (_, j) => indexFrom(sha256("bsb/epoch|", Buffer.from(nonce), u32(j)), n));
+export const epochIndices = (nonce: Uint8Array, n: number, q: number): number[] => {
+  if (!Number.isSafeInteger(n) || n <= 0) throw new RangeError("n must be a positive safe integer");
+  if (!Number.isSafeInteger(q) || q <= 0) throw new RangeError("q must be a positive safe integer");
+  return Array.from({ length: q }, (_, j) => indexFrom(sha256("bsb/epoch|", Buffer.from(nonce), u32(j)), n));
+};
 
 export interface EpochProof { readonly chunks: Buffer[]; readonly paths: Buffer[][] }
 
@@ -122,8 +140,14 @@ export function proveEpoch(held: Map<number, Buffer>, t: Tree, nonce: Uint8Array
 }
 
 export function verifyEpoch(root: Uint8Array, n: number, nonce: Uint8Array, q: number, p: EpochProof): boolean {
+  if (!Number.isSafeInteger(n) || n <= 0 || !Number.isSafeInteger(q) || q <= 0) return false;
+  if (!p || !Array.isArray(p.chunks) || !Array.isArray(p.paths) || p.chunks.length !== q || p.paths.length !== q) return false;
   const idx = epochIndices(nonce, n, q);
-  return idx.every((i, j) => p.chunks[j].length === CHUNK && merkleVerify(root, n, i, p.chunks[j], [...p.paths[j]]));
+  return idx.every((i, j) => {
+    const ch = p.chunks[j];
+    const path = p.paths[j];
+    return Boolean(ch && ch.length === CHUNK && Array.isArray(path) && merkleVerify(root, n, i, ch, [...path]));
+  });
 }
 
 /** A provider that keeps a fraction f of chunks passes an epoch with probability f^q (indices drawn with
@@ -264,6 +288,16 @@ export type ScriptResult = { ok: true } | { ok: false; why: string };
  *  the script and control block) over 80 bytes, as bad-witness-nonstandard. */
 export const isStandardTapscriptStack = (stack: Buffer[]): boolean => stack.every((w) => w.length <= MAX_STANDARD_ITEM);
 
+const decodeLockNum = (b: Buffer): number | null => {
+  if (b.length > 5) return null;
+  if (b.length > 0) {
+    const last = b[b.length - 1];
+    if ((last & 0x7f) === 0 && (b.length <= 1 || (b[b.length - 2] & 0x80) === 0)) return null;
+  }
+  const v = decodeNum(b);
+  return v < 0 ? null : v;
+};
+
 /** BIP342 rules that matter here: every initial stack element ≤ 520 bytes; a non-empty invalid
  *  signature fails the script; CHECKSIG with an empty signature pushes false; exactly one true element
  *  must remain (clean stack is consensus in tapscript). */
@@ -273,7 +307,12 @@ export function runTapscript(s: Buffer, witness: Buffer[], ctx: SpendCtx): Scrip
   const truthy = (b: Buffer | undefined) => b !== undefined && b.some((x, i) => x !== 0 && !(i === b.length - 1 && x === 0x80));
   for (let pc = 0; pc < s.length; ) {
     const op = s[pc++];
-    if (op >= 1 && op <= 75) { st.push(s.subarray(pc, pc + op)); pc += op; continue; }
+    if (op >= 1 && op <= 75) {
+      if (pc + op > s.length) return { ok: false, why: "truncated script pushdata" };
+      st.push(s.subarray(pc, pc + op));
+      pc += op;
+      continue;
+    }
     if (op >= 0x51 && op <= 0x60) { st.push(Buffer.from([op - 0x50])); continue; }
     switch (op) {
       case OP.DROP: if (!st.pop()) return { ok: false, why: "DROP on empty stack" }; break;
@@ -289,9 +328,10 @@ export function runTapscript(s: Buffer, witness: Buffer[], ctx: SpendCtx): Scrip
       case OP.CHECKSIG: case OP.CHECKSIGVERIFY: {
         const pub = st.pop(), sig = st.pop();
         if (!pub || sig === undefined) return { ok: false, why: "CHECKSIG on short stack" };
+        if (pub.length === 0) return { ok: false, why: "CHECKSIG with empty pubkey" };
         let good = false;
         if (sig.length > 0) {
-          if (!schnorrVerify(ctx.digest, pub, sig)) return { ok: false, why: "invalid signature" };
+          if (pub.length !== 32 || !schnorrVerify(ctx.digest, pub, sig)) return { ok: false, why: "invalid signature" };
           good = true;
         }
         if (op === OP.CHECKSIGVERIFY) { if (!good) return { ok: false, why: "CHECKSIGVERIFY with empty signature" }; }
@@ -301,13 +341,18 @@ export function runTapscript(s: Buffer, witness: Buffer[], ctx: SpendCtx): Scrip
       case OP.CLTV: {
         const t = st[st.length - 1];
         if (!t) return { ok: false, why: "CLTV on empty stack" };
-        if (ctx.lockTime < decodeNum(t)) return { ok: false, why: "CLTV: locktime not reached" };
+        const need = decodeLockNum(t);
+        if (need === null || !Number.isSafeInteger(ctx.lockTime) || ctx.lockTime < 0) return { ok: false, why: "CLTV: invalid locktime" };
+        if ((ctx.lockTime < 500_000_000) !== (need < 500_000_000)) return { ok: false, why: "CLTV: locktime domain mismatch" };
+        if (ctx.lockTime < need) return { ok: false, why: "CLTV: locktime not reached" };
         break;
       }
       case OP.CSV: {
         const t = st[st.length - 1];
         if (!t) return { ok: false, why: "CSV on empty stack" };
-        if (ctx.age < decodeNum(t)) return { ok: false, why: "CSV: relative lock not reached" };
+        const need = decodeLockNum(t);
+        if (need === null || !Number.isSafeInteger(ctx.age) || ctx.age < 0) return { ok: false, why: "CSV: invalid relative lock" };
+        if (ctx.age < need) return { ok: false, why: "CSV: relative lock not reached" };
         break;
       }
       default: return { ok: false, why: `opcode 0x${op.toString(16)} not in this model` };

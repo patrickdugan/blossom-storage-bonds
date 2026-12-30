@@ -122,3 +122,16 @@ test('reject value creation or unavailable transaction provenance',async()=>{
   const y=good();y.parent.vout=[];
   await assert.rejects(observe(y.manifest,y.source),/missing Bitcoin output/);
 });
+test('reject duplicate vin inputs masquerading as distinct expected inputs and malformed amount strings',async()=>{
+  const prev2='44'.repeat(32);
+  const x=good();
+  x.manifest.transactions[0].inputs=[prev+':0',prev2+':0'];
+  x.transaction.vin=[{txid:prev,vout:0},{txid:prev,vout:0}];
+  await assert.rejects(observe(x.manifest,x.source),/input set differs/);
+  const y=good();
+  y.parent.vout[0].value='';
+  await assert.rejects(observe(y.manifest,y.source),/invalid Bitcoin amount/);
+  const z=good();
+  z.parent.vout[0].value='0.000610009';
+  await assert.rejects(observe(z.manifest,z.source),/invalid Bitcoin amount/);
+});

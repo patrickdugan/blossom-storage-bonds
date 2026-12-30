@@ -47,9 +47,11 @@ fn exact_signed(
         [0,2],&unsigned,&[principal.clone(),sponsor.clone()],taproot_key,rng)?;
     require(second_required,"one share authorized presigned exit")?;
     let complete=checked_sponsor(rpc,&frost_signed,principal)?;
-    let inputs=principal.value.to_sat()+sponsor.value.to_sat();
-    let outputs:u64=complete.output.iter().map(|v|v.value.to_sat()).sum();
-    require(inputs>=outputs&&inputs-outputs==EXTERNAL_FEE,
+    let inputs=principal.value.to_sat().checked_add(sponsor.value.to_sat())
+        .ok_or("pre-signed recovery input sum overflowed")?;
+    let outputs:u64=complete.output.iter().try_fold(0u64,|acc,v|acc.checked_add(v.value.to_sat()))
+        .ok_or("pre-signed recovery output sum overflowed")?;
+    require(inputs.checked_sub(outputs)==Some(EXTERNAL_FEE),
         "pre-signed recovery fee consumed owner entitlement")?;
     Ok(complete)
 }

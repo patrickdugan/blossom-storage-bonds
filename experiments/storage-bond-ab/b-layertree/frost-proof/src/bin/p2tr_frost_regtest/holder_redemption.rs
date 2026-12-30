@@ -48,7 +48,7 @@ fn owner_psbt(
     let (destination,script)=rpc.address(holder)?;
     let reduced=original_sats-1_000;
     let mut obj=serde_json::Map::new();
-    obj.insert(destination,json!(reduced as f64/100_000_000.0));
+    obj.insert(destination,json!(sats_to_btc(reduced)));
     let unsigned=rpc.text("createpsbt",&[
         json!([{"txid":payout.txid.to_string(),"vout":payout.vout}]),
         Value::Object(obj),json!(0),json!(true),
